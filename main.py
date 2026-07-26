@@ -6,6 +6,9 @@ from astrbot.api import FunctionTool, logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star
 
+AUTH_KV_KEY = "toolsetting_authorizations"
+DURATION_KV_KEY = "toolsetting_durations"
+
 
 class ToolSettingPlugin(Star):
     def __init__(self, context: Context, config: dict | None = None):
@@ -44,12 +47,76 @@ class ToolSettingPlugin(Star):
         self._authorizations: dict[str, dict[str, Any]] = {}
         self._tool_start_times: dict[str, dict[str, float]] = {}
         self._tool_durations: dict[str, collections.deque[float]] = {}
+        self._durations_dirty = False
 
     async def initialize(self) -> None:
+        await self._load_authorizations()
+        await self._load_tool_durations()
         logger.info("ToolSettingPlugin initialized")
 
     async def terminate(self) -> None:
+        await self._save_authorizations()
+        await self._save_tool_durations()
         logger.info("ToolSettingPlugin terminated")
+
+    async def _load_authorizations(self) -> None:
+        try:
+            data = await self.get_kv_data(AUTH_KV_KEY, None)
+            if isinstance(data, dict):
+                now = time.time()
+                for key, auth in list(data.items()):
+                    if not isinstance(auth, dict):
+                        continue
+                    if now > auth.get("expires_at", 0) or auth.get("retries_left", 0) <= 0:
+                        del data[key]
+                self._authorizations = data
+                if data:
+                    logger.info(f"[ToolSetting] loaded {len(data)} authorizations")
+        except Exception:
+            pass
+
+    async def _save_authorizations(self) -> None:
+        try:
+            now = time.time()
+            clean = {
+                k: v
+                for k, v in self._authorizations.items()
+                if now <= v.get("expires_at", 0) and v.get("retries_left", 0) > 0
+            }
+            await self.put_kv_data(AUTH_KV_KEY, clean if clean else None)
+        except Exception:
+            pass
+
+    async def _load_tool_durations(self) -> None:
+        try:
+            data = await self.get_kv_data(DURATION_KV_KEY, None)
+            if isinstance(data, dict):
+                for tool_name, durations in data.items():
+                    if isinstance(durations, list):
+                        dq = collections.deque(maxlen=self.history_window)
+                        for v in durations:
+                            if isinstance(v, (int, float)):
+                                dq.append(float(v))
+                        if dq:
+                            self._tool_durations[tool_name] = dq
+                if self._tool_durations:
+                    logger.info(
+                        f"[ToolSetting] loaded durations for {len(self._tool_durations)} tools"
+                    )
+        except Exception:
+            pass
+
+    async def _save_tool_durations(self) -> None:
+        if not self._durations_dirty:
+            return
+        try:
+            data = {
+                k: list(v) for k, v in self._tool_durations.items() if v
+            }
+            await self.put_kv_data(DURATION_KV_KEY, data if data else None)
+            self._durations_dirty = False
+        except Exception:
+            pass
 
     def _get_session_key(self, event: AstrMessageEvent) -> str:
         return event.unified_msg_origin
@@ -202,7 +269,7 @@ class ToolSettingPlugin(Star):
                     MessageChain().message(
                         f"⚠️ 工具调用次数接近上限 ({current}/{max_step})，"
                         f"剩余 {remaining} 次。\n"
-                        f"如需继续多轮执行或延长单次超时，请请求管理员使用 /toolauthorize 授权。\n"
+                        f"如需继续多轮执行，请请求管理员使用 /toolauthorize 授权。\n"
                         f"会话 ID: {session_key}"
                     )
                 )
@@ -247,21 +314,25 @@ class ToolSettingPlugin(Star):
             tool.name, collections.deque(maxlen=self.history_window)
         )
         durations.append(duration)
+        self._durations_dirty = True
 
         if duration >= self.timeout_warning_seconds:
             default_timeout = self._get_default_timeout()
             auto_timeout = self._compute_auto_timeout(default_timeout)
             msg = (
                 f"⏱ 工具 {tool.name} 执行耗时 {duration:.1f} 秒 "
-                f"(系统超时: {default_timeout} 秒"
+                f"(系统超时: {default_timeout}s"
             )
             if auto_timeout != default_timeout:
-                msg += f"，自动延长后: {auto_timeout} 秒"
+                msg += f"，下次自动延长至 {auto_timeout}s"
             msg += ")。"
             if self._is_authorized(session_key):
-                msg += f"\n当前授权超时: {auto_timeout + self.extra_tool_timeout} 秒"
-            elif auto_timeout == default_timeout:
-                msg += "\n如需延长超时，请请求管理员使用 /toolauthorize 授权。"
+                msg += f"\n授权叠加后超时: {auto_timeout + self.extra_tool_timeout}s"
+            else:
+                msg += (
+                    f"\n单次超时无需管理员，插件会自动根据耗时历史调整。"
+                    f"管理员授权可额外叠加 {self.extra_tool_timeout}s。"
+                )
             try:
                 await event.send(MessageChain().message(msg))
             except Exception:
@@ -282,6 +353,9 @@ class ToolSettingPlugin(Star):
         self._max_step_cache.pop(session_key, None)
         self._warning_sent.pop(session_key, None)
         self._tool_start_times.pop(session_key, None)
+
+        if self._durations_dirty:
+            await self._save_tool_durations()
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("toolauthorize")
@@ -308,13 +382,14 @@ class ToolSettingPlugin(Star):
             "authorized_by": event.get_sender_id(),
             "authorized_at": time.time(),
         }
+        await self._save_authorizations()
 
         default_timeout = self._get_default_timeout()
         auto_timeout = self._compute_auto_timeout(default_timeout)
         timeout_info = f"{default_timeout}s"
         if auto_timeout != default_timeout:
-            timeout_info += f" (自动延长: {auto_timeout}s)"
-        timeout_info += f" -> {auto_timeout + self.extra_tool_timeout}s"
+            timeout_info += f" → 自动延长 {auto_timeout}s"
+        timeout_info += f" → 授权叠加 {auto_timeout + self.extra_tool_timeout}s"
 
         yield event.plain_result(
             f"{'🔄 已更新' if existing else '✅ 已授权'}会话 {target_session} 的工具调用扩展。\n"
@@ -338,12 +413,14 @@ class ToolSettingPlugin(Star):
             f"会话 ID: {session_key}",
             f"当前调用次数: {current}",
             f"系统次数上限: {max_step}",
-            f"系统单次超时: {default_timeout} 秒",
+            f"系统单次超时: {default_timeout}s",
             f"警告阈值: {int(max_step * self.warning_ratio)}",
         ]
 
         if self.auto_extend_timeout and auto_timeout != default_timeout:
-            lines.append(f"自动延长后超时: {auto_timeout} 秒")
+            lines.append(f"自动延长后超时: {auto_timeout}s")
+        elif self.auto_extend_timeout:
+            lines.append("自动延长: 暂未触发（工具耗时正常）")
 
         auth = self._authorizations.get(session_key)
         if (
@@ -355,18 +432,18 @@ class ToolSettingPlugin(Star):
             effective_timeout = auto_timeout + self.extra_tool_timeout
             lines.append("🔓 授权状态: 已授权")
             lines.append(f"剩余重试: {auth.get('retries_left', 0)}")
-            lines.append(f"剩余有效时间: {remaining} 秒")
-            lines.append(f"授权后单次超时: {effective_timeout} 秒")
+            lines.append(f"剩余有效时间: {remaining}s")
+            lines.append(f"授权后单次超时: {effective_timeout}s")
         else:
             lines.append("🔒 授权状态: 未授权")
 
         if self._tool_durations:
             lines.append("")
-            lines.append("📈 工具耗时统计 (P90):")
+            lines.append("📈 工具耗时统计 (P90) [持久化]:")
             for tool_name, durations in sorted(self._tool_durations.items()):
                 if durations:
                     p90 = self._compute_p90(list(durations))
-                    lines.append(f"  {tool_name}: {p90:.1f} 秒 (最近 {len(durations)} 次)")
+                    lines.append(f"  {tool_name}: {p90:.1f}s (最近 {len(durations)} 次)")
 
         yield event.plain_result("\n".join(lines))
 
@@ -383,6 +460,7 @@ class ToolSettingPlugin(Star):
 
         if target_session in self._authorizations:
             del self._authorizations[target_session]
+            await self._save_authorizations()
             yield event.plain_result(f"✅ 已撤销会话 {target_session} 的授权。")
         else:
             yield event.plain_result(f"会话 {target_session} 没有有效的授权。")
@@ -403,12 +481,12 @@ class ToolSettingPlugin(Star):
             yield event.plain_result("当前没有有效的授权。")
             return
 
-        lines = ["📋 当前有效授权:"]
+        lines = ["📋 当前有效授权 [持久化]:"]
         for key, auth in self._authorizations.items():
             remaining_time = max(0, int(auth.get("expires_at", 0) - now))
             lines.append(
                 f"  - {key}: 剩余重试 {auth.get('retries_left', 0)} 次, "
-                f"剩余 {remaining_time} 秒"
+                f"剩余 {remaining_time}s"
             )
 
         yield event.plain_result("\n".join(lines))
