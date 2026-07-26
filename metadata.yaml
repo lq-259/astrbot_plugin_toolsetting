@@ -1,0 +1,4 @@
+name: astrbot_plugin_toolsetting
+desc: 监控工具调用次数，接近限制时通知用户，支持管理员授权扩展工具调用限制。
+author: community
+version: 1.0.0

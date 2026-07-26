@@ -1,0 +1,68 @@
+{
+  "warning_threshold": {
+    "description": "工具调用次数警告阈值（占 max_agent_step 的比例）",
+    "type": "float",
+    "hint": "取值范围 0.0~1.0，例如 0.8 表示在达到 80% 时警告",
+    "default": 0.8
+  },
+  "enable_auto_stop": {
+    "description": "是否启用自动停止",
+    "type": "bool",
+    "hint": "启用后，当未授权会话的工具调用次数接近系统上限时，将自动停止 agent 并提示用户请求管理员授权",
+    "default": true
+  },
+  "auto_extend_timeout": {
+    "description": "是否根据工具历史耗时自动延长超时",
+    "type": "bool",
+    "hint": "启用后，如果某工具历史 p90 耗时接近系统超时上限，下次运行时自动延长 run_context.tool_call_timeout",
+    "default": true
+  },
+  "auto_extend_ratio": {
+    "description": "自动延长时间倍数",
+    "type": "float",
+    "hint": "自动延长时，新超时 = max(系统超时, 历史p90耗时 × 此倍数)，默认 1.5",
+    "default": 1.5
+  },
+  "auto_extend_slow_threshold": {
+    "description": "触发自动延长的耗时占比阈值",
+    "type": "float",
+    "hint": "当某工具历史 p90 耗时 > 系统超时 × 此阈值时触发自动延长，默认 0.7",
+    "default": 0.7
+  },
+  "max_auto_timeout": {
+    "description": "自动延长后的超时上限（秒）",
+    "type": "int",
+    "hint": "自动延长不会超过此值，默认 600 秒",
+    "default": 600
+  },
+  "history_window": {
+    "description": "用于计算 p90 的历史记录窗口大小",
+    "type": "int",
+    "hint": "记录最近多少次工具调用的耗时用于判断是否需要延长超时，默认 10",
+    "default": 10
+  },
+  "authorization_ttl": {
+    "description": "管理员授权有效期（秒）",
+    "type": "int",
+    "hint": "授权后在此时间内有效，超时后自动失效，默认 600 秒（10 分钟）",
+    "default": 600
+  },
+  "max_authorized_retries": {
+    "description": "单次授权允许的最大重试次数",
+    "type": "int",
+    "hint": "用户获得授权后，最多可以重试多少轮对话",
+    "default": 3
+  },
+  "extra_tool_timeout": {
+    "description": "管理员授权后额外增加的单次工具超时时间（秒）",
+    "type": "int",
+    "hint": "授权后 tool_call_timeout 将在自动延长基础上再增加此值，默认 120 秒",
+    "default": 120
+  },
+  "timeout_warning_seconds": {
+    "description": "工具执行耗时超过此秒数时发送提醒",
+    "type": "int",
+    "hint": "当某个工具执行超过此秒数时，会发送提示消息，默认 60 秒",
+    "default": 60
+  }
+}
